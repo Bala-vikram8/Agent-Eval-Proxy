@@ -233,6 +233,35 @@ def test_grounded_judge_failures_are_bounded_and_recorded(engine, conn, db):
         "a failed evaluation is not a finding; it shows as failed instead"
 
 
+@pytest.mark.parametrize("recovers", [True, False])
+def test_grounded_judge_cost_includes_malformed_attempts(engine, conn, db, monkeypatch, recovers):
+    trace = add_grounded_trace(db, GOOD, [POLICY, CLAIM])
+    valid = json.dumps({"addresses_request": True, "evidence_sufficient": True,
+                        "claims": [], "missing_information": []})
+    attempts = iter([("bad json", 17, 3), (valid if recovers else "bad json", 23, 5)])
+
+    def call(*args):
+        content, prompt, completion = next(attempts)
+        return content, {"prompt_tokens": prompt, "completion_tokens": completion}
+
+    monkeypatch.setattr(engine, "MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(engine, "RETRY_BASE_SECONDS", 30)
+    monkeypatch.setattr(engine, "call_judge", call)
+    client = engine.make_client()
+    engine.enqueue_grounded(conn)
+    assert engine.process_grounded_one(conn, client)
+    first = evaluations(db)[trace]
+    assert first["status"] == "pending"
+    assert (first["judge_prompt_tokens"], first["judge_completion_tokens"]) == (17, 3)
+
+    with conn, conn.cursor() as cur:
+        cur.execute("UPDATE trace_evaluations SET next_attempt_at = now() WHERE trace_id = %s", (trace,))
+    assert engine.process_grounded_one(conn, client)
+    final = evaluations(db)[trace]
+    assert final["status"] == ("completed" if recovers else "failed")
+    assert (final["judge_prompt_tokens"], final["judge_completion_tokens"]) == (40, 8)
+
+
 def test_redelivered_result_cannot_open_a_second_review(engine, conn, db):
     trace = add_grounded_trace(db, "Collect $999.00.", [POLICY])
     engine.run_once(conn, engine.make_client())

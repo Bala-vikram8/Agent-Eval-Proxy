@@ -1,6 +1,7 @@
 """Renders the Streamlit dashboard headlessly against real views."""
 import contextlib
 
+import httpx
 import psycopg2
 import pytest
 from psycopg2.extras import Json
@@ -34,6 +35,26 @@ def insert(dsn, rows):
 def test_empty_database_shows_hint(monkeypatch, db):
     app = run_dashboard(monkeypatch, db)
     assert "No traces yet" in app.info[0].value
+
+
+def test_spool_alert_clears_after_recovery_but_dropped_count_remains(monkeypatch, db):
+    insert(db, [{"model": "gpt-4o-mini", "status": 200, "latency": 10, "pt": 1, "ct": 1,
+                 "eval": "scored", "score": 1.0}])
+    store = {"spool_depth": 2, "spool_capacity": 2, "postgres_ok": False,
+             "dropped": 1, "dead_letter_rows": 0}
+    monkeypatch.setenv("PROXY_READY_URL", "http://proxy.test/health/ready")
+    monkeypatch.setattr(httpx, "get", lambda *args, **kw: httpx.Response(
+        503 if store["spool_depth"] else 200,
+        json={"status": "unready" if store["spool_depth"] else "ready", "trace_store": store},
+    ))
+    app = run_dashboard(monkeypatch, db)
+    assert any("spool is full" in error.value for error in app.error)
+
+    store.update(spool_depth=0, postgres_ok=True)
+    app.run()
+    assert not app.exception
+    assert not any("spool" in error.value for error in app.error)
+    assert any(m.label == "Dropped traces since proxy start" and m.value == "1" for m in app.metric)
 
 
 def test_metrics_cover_all_traces_not_just_recent(monkeypatch, db):

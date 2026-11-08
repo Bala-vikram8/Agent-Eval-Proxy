@@ -128,10 +128,10 @@ Not covered: losing the spool volume itself, running several proxy replicas agai
 
 ## Observability
 
-* `/health/live` reports whether the process is up. `/health/ready` reports degraded while Postgres is down and 503 when the spool is full.
+* `/health/live` reports whether the process is up. `/health/ready` reports degraded while Postgres is down and 503 when the spool is full. Database exception details stay in service logs.
 * `/metrics` exports Prometheus text: spool depth, spooled, written, dropped and dead lettered totals, and drain failures. It requires `PROXY_API_KEY` when one is set.
 * Logs are JSON lines with trace ids, statuses and latencies. They never contain message content or keys (checked in the end to end script).
-* The dashboard shows p95 ingestion delay, client disconnects, eval backlog and expired leases, and worker heartbeats, with alerts when a worker goes quiet or the backlog ages.
+* The dashboard shows p95 ingestion delay, client disconnects, eval backlog and expired leases, and worker heartbeats. The full-spool alert clears when capacity is available again. The dropped-trace total remains visible.
 
 ## Security boundaries
 

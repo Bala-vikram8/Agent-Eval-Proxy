@@ -199,6 +199,8 @@ def test_readiness_reports_database_outage_and_full_spool(start_proxy, mock_upst
     client_for(url).chat.completions.create(model="gpt-4o-mini", messages=TICKET)
     ready = wait_for(lambda: (r := httpx.get(f"{url}/health/ready")).json()["trace_store"]["postgres_ok"] is False and r)
     assert ready.status_code == 200 and ready.json()["status"].startswith("degraded")
+    assert "last_error" not in ready.json()["trace_store"]
+    assert "nobody" not in ready.text
     assert httpx.get(f"{url}/health/live").json() == {"status": "ok"}
 
     for _ in range(2):

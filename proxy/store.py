@@ -88,7 +88,6 @@ class TraceStore:
                          "drain_failures": 0}
         self.recovered_at_start = self._depth
         self.last_success_at: float | None = None
-        self.last_error: str | None = None
         self.postgres_ok: bool | None = None
         if self._depth:
             log.info("spool holds %s traces from a previous run, they will be written first", self._depth)
@@ -260,7 +259,6 @@ class TraceStore:
             log.warning("Postgres unavailable, traces stay in the spool: %s", str(exc).strip()[:200],
                         extra={"spool_depth": self.depth})
         self.postgres_ok = False
-        self.last_error = f"{type(exc).__name__}: {str(exc).strip()[:200]}"
         self.counters["drain_failures"] += 1
         self._close_pg()
 
@@ -284,6 +282,7 @@ class TraceStore:
             return self._db.execute("SELECT count(*) FROM dead_letter").fetchone()[0]
 
     def stats(self) -> dict:
+        """Probe-safe counters and status. Detailed database errors stay in the logs."""
         return {
             "spool_depth": self.depth,
             "spool_capacity": self._max_rows,
@@ -291,7 +290,6 @@ class TraceStore:
             "dead_letter_rows": self.dead_letter_count(),
             "postgres_ok": self.postgres_ok,
             "last_success_at": self.last_success_at,
-            "last_error": self.last_error,
             "recovered_at_start": self.recovered_at_start,
             **self.counters,
         }

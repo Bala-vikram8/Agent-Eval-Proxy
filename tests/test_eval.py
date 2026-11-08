@@ -3,6 +3,7 @@ import contextlib
 import importlib
 import json
 import sys
+import time
 
 import psycopg2
 import pytest
@@ -188,6 +189,37 @@ def test_heartbeat_is_recorded(engine, conn, db):
     engine.heartbeat(conn, 7, 1, None)
     [row] = fetch(db, "SELECT processed, failures, last_error FROM worker_heartbeats")
     assert (row["processed"], row["failures"], row["last_error"]) == (7, 1, None)
+
+
+def test_worker_heartbeats_continue_during_eval_after_database_reconnect(engine, db, monkeypatch):
+    class StopWorker(Exception):
+        pass
+
+    reconnected = False
+
+    def slow_work(conn, client):
+        nonlocal reconnected
+        if not reconnected:
+            reconnected = True
+            raise psycopg2.OperationalError("simulated connection loss")
+        deadline = time.monotonic() + 3
+        first_seen = None
+        while time.monotonic() < deadline:
+            rows = fetch(db, "SELECT last_seen_at FROM worker_heartbeats WHERE failures = 1 AND last_error IS NULL")
+            if rows:
+                seen = rows[0]["last_seen_at"]
+                if first_seen is not None and seen > first_seen:
+                    raise StopWorker
+                first_seen = seen
+            time.sleep(0.02)
+        pytest.fail("heartbeat did not advance while evaluation work was blocked")
+
+    monkeypatch.setenv("DATABASE_URL", db)
+    monkeypatch.setattr(engine, "HEARTBEAT_SECONDS", 0.05, raising=False)
+    monkeypatch.setattr(engine, "POLL_SECONDS", 0.05)
+    monkeypatch.setattr(engine, "run_once", slow_work)
+    with pytest.raises(StopWorker):
+        engine.main()
 
 
 def test_retention_deletes_only_old_traces(engine, conn, db, monkeypatch):

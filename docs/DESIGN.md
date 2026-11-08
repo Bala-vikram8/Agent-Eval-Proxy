@@ -63,7 +63,7 @@ Why the code is shaped the way it is, what each choice costs, what is guaranteed
 * **Retries.** A judge error schedules a retry with capped exponential backoff and gives up after `JUDGE_MAX_ATTEMPTS`. Attempts are counted at claim time, so a worker that crashes every time on the same row still exhausts the limit.
 * **Poison rows.** An unexpected exception marks that row `failed` and the worker moves on.
 * **Grounding** uses the same pattern in `trace_evaluations`, one row per trace and evaluation type, created only for traces that asked for it.
-* **Heartbeats.** Each worker upserts `worker_heartbeats` every loop with counts and its last error. The dashboard alerts when the newest heartbeat is older than `ALERT_WORKER_STALE_SECONDS`.
+* **Heartbeats.** Each worker reports liveness every five seconds on a separate database connection, including while a judge call is in flight. A successful reconnect clears the last connection error. The dashboard uses heartbeat age for liveness and reports backlog age and expired leases separately.
 * To requeue failed rows after fixing the judge: `UPDATE traces SET eval_status = 'pending', eval_attempts = 0, eval_next_attempt_at = now() WHERE eval_status = 'failed';`
 
 ## Relevance judge

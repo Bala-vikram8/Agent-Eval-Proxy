@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import socket
+import threading
 import time
 import uuid
 
@@ -58,6 +59,7 @@ RETRY_MAX_SECONDS = float(os.getenv("JUDGE_RETRY_MAX_SECONDS", "900"))
 JUDGE_TIMEOUT_SECONDS = float(os.getenv("JUDGE_TIMEOUT_SECONDS", "60"))
 LEASE_SECONDS = float(os.getenv("EVAL_LEASE_SECONDS", str(JUDGE_TIMEOUT_SECONDS * 2)))
 POLL_SECONDS = float(os.getenv("EVAL_POLL_SECONDS", "5"))
+HEARTBEAT_SECONDS = 5
 RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "0"))
 WORKER_ID = os.getenv("WORKER_ID") or f"{socket.gethostname()}-{os.getpid()}"
 # Grounded verdicts that open a review item. A reply that does not address the request always does.
@@ -172,7 +174,7 @@ def call_judge(client: OpenAI, messages: list[dict], max_tokens: int) -> tuple[s
     usage = result.usage
     tokens = {"prompt_tokens": usage.prompt_tokens if usage else None,
               "completion_tokens": usage.completion_tokens if usage else None}
-    return result.choices[0].message.content, tokens
+    return result.choices[0].message.content if result.choices else None, tokens
 
 
 def judge(client: OpenAI, system: str, user: str, reply: str) -> dict:
@@ -286,13 +288,13 @@ def enqueue_grounded(conn) -> int:
         return cur.rowcount
 
 
-def grounded_judge_fn(client: OpenAI | None):
-    if client is None:
-        return None
-
-    def run(messages):
-        return call_judge(client, messages, 1200)
-    return run
+# Preserve NULL when no usage was reported and accumulate each attempt that did report it.
+ADD_GROUNDED_USAGE = """
+    judge_prompt_tokens = coalesce(judge_prompt_tokens + %(prompt_tokens)s,
+                                   judge_prompt_tokens, %(prompt_tokens)s),
+    judge_completion_tokens = coalesce(judge_completion_tokens + %(completion_tokens)s,
+                                       judge_completion_tokens, %(completion_tokens)s)
+"""
 
 
 def process_grounded_one(conn, client: OpenAI | None) -> bool:
@@ -335,36 +337,47 @@ def finish_grounded(conn, client, job: dict, trace: dict, token: str) -> None:
                                   grounded.RUBRIC_VERSION, job["id"], token))
         return
 
+    usage = {"prompt_tokens": None, "completion_tokens": None}
+
+    def ask_judge(messages):
+        content, tokens = call_judge(client, messages, 1200)
+        usage.update(tokens)
+        return content, tokens
+
     try:
-        result = grounded.evaluate(case, grounded_judge_fn(client), REVIEW_VERDICTS)
+        result = grounded.evaluate(case, ask_judge if client is not None else None, REVIEW_VERDICTS)
     except Exception as exc:  # noqa: BLE001  judge transport errors and malformed output
         attempts = job["attempts"]
         error = f"{type(exc).__name__}: {exc}"[:500]
-        if attempts >= MAX_ATTEMPTS:
-            finalize(conn, """UPDATE trace_evaluations SET status = 'failed', error = %s, judge_model = %s,
-                              completed_at = now(), lease_until = NULL, rubric_version = %s
-                              WHERE id = %s AND claim_token = %s""",
-                     (error, JUDGE_MODEL, grounded.RUBRIC_VERSION, job["id"], token))
+        exhausted = attempts >= MAX_ATTEMPTS
+        finalize(conn, f"""UPDATE trace_evaluations
+                           SET status = %(status)s, error = %(error)s, judge_model = %(model)s,
+                               completed_at = CASE WHEN %(exhausted)s THEN now() END,
+                               next_attempt_at = CASE WHEN %(exhausted)s THEN next_attempt_at
+                                   ELSE now() + make_interval(secs => %(delay)s) END,
+                               lease_until = NULL, rubric_version = %(rubric)s, {ADD_GROUNDED_USAGE}
+                           WHERE id = %(id)s AND claim_token = %(token)s""",
+                 {**usage, "status": "failed" if exhausted else "pending", "error": error,
+                  "model": JUDGE_MODEL if client is not None else None, "exhausted": exhausted,
+                  "delay": backoff_seconds(attempts), "rubric": grounded.RUBRIC_VERSION,
+                  "id": job["id"], "token": token})
+        if exhausted:
             log.warning("grounded evaluation failed after %s attempts: %s", attempts, error,
                         extra={"evaluation_id": job["id"]})
-        else:
-            finalize(conn, """UPDATE trace_evaluations SET status = 'pending', error = %s, lease_until = NULL,
-                              next_attempt_at = now() + make_interval(secs => %s)
-                              WHERE id = %s AND claim_token = %s""",
-                     (error, backoff_seconds(attempts), job["id"], token))
         return
 
-    usage = result.pop("usage") or {}
+    result.pop("usage")
     judge_ran = result["layers"]["llm_judge"] != "not run"
     with conn, conn.cursor() as cur:
         cur.execute(
-            """UPDATE trace_evaluations SET status = 'completed', verdict = %s, addresses_request = %s, needs_review = %s,
-                   result = %s, rubric_version = %s, judge_model = %s, judge_prompt_tokens = %s,
-                   judge_completion_tokens = %s, error = NULL, completed_at = now(), lease_until = NULL
-               WHERE id = %s AND claim_token = %s""",
-            (result["verdict"], result["addresses_request"], result["needs_review"], Json(result),
-             grounded.RUBRIC_VERSION, JUDGE_MODEL if judge_ran else None, usage.get("prompt_tokens"),
-             usage.get("completion_tokens"), job["id"], token))
+            f"""UPDATE trace_evaluations SET status = 'completed', verdict = %(verdict)s,
+                   addresses_request = %(addresses_request)s, needs_review = %(needs_review)s,
+                   result = %(result)s, rubric_version = %(rubric)s, judge_model = coalesce(%(model)s, judge_model),
+                   {ADD_GROUNDED_USAGE}, error = NULL, completed_at = now(), lease_until = NULL
+               WHERE id = %(id)s AND claim_token = %(token)s""",
+            {**usage, "verdict": result["verdict"], "addresses_request": result["addresses_request"],
+             "needs_review": result["needs_review"], "result": Json(result), "rubric": grounded.RUBRIC_VERSION,
+             "model": JUDGE_MODEL if judge_ran else None, "id": job["id"], "token": token})
         if cur.rowcount != 1:
             log.warning("lease lost before the result was written", extra={"evaluation_id": job["id"]})
             conn.rollback()
@@ -415,6 +428,26 @@ def heartbeat(conn, processed: int, failures: int, error: str | None) -> None:
             (WORKER_ID, processed, failures, error, JUDGE_MODEL))
 
 
+def publish_heartbeats(dsn: str, snapshot, stop: threading.Event) -> None:
+    """Use a separate connection so a slow judge never holds up the liveness signal."""
+    conn = None
+    try:
+        while not stop.is_set():
+            try:
+                if conn is None or conn.closed:
+                    conn = psycopg2.connect(dsn, connect_timeout=5, options="-c statement_timeout=5000")
+                heartbeat(conn, *snapshot())
+            except psycopg2.Error as exc:
+                log.warning("heartbeat unavailable: %s", type(exc).__name__)
+                if conn is not None:
+                    conn.close()
+                conn = None
+            stop.wait(HEARTBEAT_SECONDS)
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def apply_retention(conn) -> int:
     with conn, conn.cursor() as cur:
         cur.execute("SELECT purge_traces_older_than(%s)", (RETENTION_DAYS,))
@@ -434,26 +467,41 @@ def make_client() -> OpenAI:
 
 
 def main() -> None:
+    dsn = os.environ["DATABASE_URL"]
     client = make_client()
     log.info("eval worker %s started, judge %s at %s", WORKER_ID, JUDGE_MODEL, JUDGE_BASE_URL or "api.openai.com")
-    conn, processed, failures, last_error, last_retention = None, 0, 0, None, 0.0
-    while True:
-        try:
-            if conn is None or conn.closed:
-                conn = psycopg2.connect(os.environ["DATABASE_URL"], connect_timeout=5)
-            processed += run_once(conn, client)
-            if RETENTION_DAYS > 0 and time.time() - last_retention > 3600:
-                apply_retention(conn)
-                last_retention = time.time()
-            heartbeat(conn, processed, failures, last_error)
-        except psycopg2.Error as exc:
-            failures += 1
-            last_error = f"{type(exc).__name__}: {str(exc).strip()[:200]}"
-            log.warning("database error, reconnecting: %s", last_error)
-            if conn is not None:
-                conn.close()
-            conn = None
-        time.sleep(POLL_SECONDS)
+    conn, processed, failures, last_retention = None, 0, 0, 0.0
+    status = (processed, failures, None)
+    stop = threading.Event()
+    publisher = threading.Thread(target=publish_heartbeats, args=(dsn, lambda: status, stop),
+                                 name="worker-heartbeat", daemon=True)
+    publisher.start()
+    try:
+        while True:
+            try:
+                if conn is None or conn.closed:
+                    conn = psycopg2.connect(dsn, connect_timeout=5)
+                    status = (processed, failures, None)
+                processed += run_once(conn, client)
+                status = (processed, failures, None)
+                if RETENTION_DAYS > 0 and time.time() - last_retention > 3600:
+                    apply_retention(conn)
+                    last_retention = time.time()
+            except psycopg2.Error as exc:
+                failures += 1
+                error = f"{type(exc).__name__}: {str(exc).strip()[:200]}"
+                status = (processed, failures, error)
+                log.warning("database error, reconnecting: %s", error)
+                if conn is not None:
+                    conn.close()
+                conn = None
+            time.sleep(POLL_SECONDS)
+    finally:
+        stop.set()
+        publisher.join(timeout=6)
+        if conn is not None:
+            conn.close()
+        client.close()
 
 
 if __name__ == "__main__":

@@ -90,8 +90,8 @@ if proxy_ready:
     store = proxy_ready["trace_store"]
     if store["postgres_ok"] is False:
         alerts.append(f"Proxy cannot reach Postgres; {store['spool_depth']} traces are waiting in its spool.")
-    if store["dropped"]:
-        alerts.append(f"Proxy dropped {store['dropped']} traces because its spool was full or unwritable.")
+    if store["spool_depth"] >= store["spool_capacity"]:
+        alerts.append("The proxy spool is full. New traces are being dropped.")
     if store["dead_letter_rows"]:
         alerts.append(f"{store['dead_letter_rows']} traces were rejected by Postgres and are in the dead letter table.")
 for alert in alerts:
@@ -129,7 +129,7 @@ if int(summary["usage_missing"]):
 
 # ---- operations -----------------------------------------------------------------------
 st.subheader("Operations")
-ops = st.columns(4)
+ops = st.columns(5)
 ops[0].metric("p95 ingestion delay", ms(summary["p95_ingest_delay_ms"]),
               help="Time from the request to the row landing in Postgres; grows during database outages")
 ops[1].metric("Client disconnects", f"{int(summary['client_disconnects'])}",
@@ -138,6 +138,8 @@ ops[2].metric("Traces with redactions", f"{int(summary['redacted_traces'])}")
 if proxy_ready:
     ops[3].metric("Proxy spool", f"{proxy_ready['trace_store']['spool_depth']} queued",
                   help=f"Status: {proxy_ready['status']}")
+    ops[4].metric("Dropped traces since proxy start", f"{proxy_ready['trace_store']['dropped']:,}",
+                  help="Cumulative drops from a full or unwritable spool.")
 else:
     ops[3].metric("Proxy spool", "n/a", help="Set PROXY_READY_URL to show the proxy's ingestion state")
 st.dataframe(backlog, hide_index=True, width="stretch")
