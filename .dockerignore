@@ -1,0 +1,14 @@
+# Only the eval image builds with the repository root as context (it needs proxy/redact.py).
+# Keep everything that image does not need out of that context.
+.git
+.github
+.venv
+.pytest_cache
+**/__pycache__
+screenshots
+tests
+bench
+docs
+scripts
+e2e-logs.txt
+.env

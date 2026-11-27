@@ -1,4 +1,10 @@
-"""AgentEval dashboard. All aggregation happens in the SQL views defined in sql/init.sql."""
+"""AgentEval dashboard. All aggregation happens in the SQL views defined in sql/init.sql.
+
+Access: set DASHBOARD_PASSWORD and the page asks for it before showing anything. Without it
+the dashboard is open to anyone who can reach its port, which is why compose binds the
+port to 127.0.0.1.
+"""
+import hmac
 import os
 from contextlib import closing
 
@@ -7,6 +13,7 @@ import psycopg2
 import streamlit as st
 
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://agenteval:agenteval@postgres:5432/agenteval")
+DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD") or None
 
 
 def query(sql: str) -> pd.DataFrame:
@@ -25,9 +32,30 @@ def usd(value) -> str:
     return f"${value:,.6f}" if value < 0.01 else f"${value:,.4f}"
 
 
+def authenticated() -> bool:
+    """Password gate. Streamlit has no HTTP basic auth of its own, so this is the equivalent:
+    nothing below renders until the right password has been entered once per session."""
+    if not DASHBOARD_PASSWORD or st.session_state.get("authenticated"):
+        return True
+    given = st.text_input("Dashboard password", type="password")
+    if given and hmac.compare_digest(given.encode("utf-8"), DASHBOARD_PASSWORD.encode("utf-8")):
+        st.session_state["authenticated"] = True
+        return True
+    if given:
+        st.error("Wrong password.")
+    return False
+
+
 st.set_page_config(page_title="AgentEval", layout="wide")
 st.title("AgentEval")
-st.caption("Every chat completion that went through the proxy, with latency, cost and judge scores.")
+
+if not authenticated():
+    st.stop()
+if not DASHBOARD_PASSWORD:
+    st.caption("No DASHBOARD_PASSWORD is set, so anyone who can reach this port can read every "
+               "stored trace. Keep the port bound to 127.0.0.1 or set a password.")
+st.caption("Every chat completion that went through the proxy, with latency, cost and judge scores. "
+           "Stored text has passed the redaction hook unless the proxy runs with REDACT_TRACES=0.")
 
 try:
     summary = query("SELECT * FROM trace_summary").iloc[0]
@@ -62,6 +90,11 @@ if int(summary["unpriced_traces"]):
         "so their cost is not counted. Add a price, for example: "
         "INSERT INTO model_prices (model, input_usd_per_mtok, output_usd_per_mtok) VALUES ('my-model', 1.00, 4.00);"
     )
+if int(summary["unpriced_judge_traces"]):
+    st.warning(
+        f"{int(summary['unpriced_judge_traces'])} verdicts come from a judge model with no row in model_prices, "
+        "so the judge cost above is incomplete. Add a price for your JUDGE_MODEL the same way."
+    )
 
 st.subheader("By model")
 st.dataframe(query("SELECT * FROM model_summary"), hide_index=True, width="stretch")
@@ -69,7 +102,7 @@ st.dataframe(query("SELECT * FROM model_summary"), hide_index=True, width="stret
 st.subheader("Recent traces")
 st.dataframe(
     query("""
-        SELECT id, created_at, model, status_code, streamed, latency_ms, ttft_ms,
+        SELECT id, started_at, run_id, model, status_code, streamed, latency_ms, ttft_ms,
                total_tokens, round(cost_usd, 6) AS cost_usd, eval_status, relevance_score
         FROM traces_enriched ORDER BY id DESC LIMIT 50
     """),
@@ -79,7 +112,7 @@ st.dataframe(
 
 st.subheader("Low relevance")
 low = query("""
-    SELECT id, relevance_score, relevance_reason, messages, response
+    SELECT id, relevance_score, relevance_reason, messages, response, redacted
     FROM traces WHERE eval_status = 'scored' AND relevance_score < 0.7
     ORDER BY relevance_score, id DESC LIMIT 10
 """)
@@ -89,7 +122,7 @@ for item in low.itertuples():
     with st.expander(f"Trace {item.id}, score {float(item.relevance_score):.2f}: {item.relevance_reason}"):
         user = next((m.get("content") for m in reversed(item.messages or []) if m.get("role") == "user"), "")
         reply = ((item.response or {}).get("choices") or [{}])[0].get("message", {}).get("content")
-        st.markdown("**User request**")
+        st.markdown("**User request**" + ("" if item.redacted else " (stored without redaction)"))
         st.text(user if isinstance(user, str) else str(user))
         st.markdown("**Assistant reply**")
         st.text(reply or "")

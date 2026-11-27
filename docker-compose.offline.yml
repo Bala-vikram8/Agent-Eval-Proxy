@@ -1,5 +1,6 @@
 # Runs the whole stack with no API key. The proxy and the judge both talk to a mock
-# upstream that returns deterministic replies and stub judge scores.
+# upstream that returns deterministic replies, and the judge is the mock's stub judge,
+# selected by the model name mock-judge.
 #   docker compose -f docker-compose.yml -f docker-compose.offline.yml up --build -d
 services:
   mock-upstream:
@@ -21,6 +22,17 @@ services:
     environment:
       JUDGE_BASE_URL: http://mock-upstream:9000/v1
       JUDGE_API_KEY: offline
+      JUDGE_MODEL: mock-judge
+      EVAL_POLL_SECONDS: "1"
     depends_on:
       mock-upstream:
         condition: service_started
+
+  # The mock serves mock-small at no cost; a DEMO_MODEL from .env must not leak in here.
+  demo:
+    environment:
+      DEMO_MODEL: mock-small
+
+  eval-cases:
+    environment:
+      DEMO_MODEL: mock-small

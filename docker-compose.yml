@@ -3,6 +3,11 @@
 name: agenteval
 
 x-database-url: &database-url postgresql://${POSTGRES_USER:-agenteval}:${POSTGRES_PASSWORD:-agenteval}@postgres:5432/${POSTGRES_DB:-agenteval}
+# The proxy refuses to start without a key when it holds an upstream key. Unset, this
+# falls back to local-dev-key for the loopback quick start; set PROXY_API_KEY in .env for
+# anything else. Set it to an empty value (PROXY_API_KEY=) together with no upstream key
+# to run in pass through mode, where callers send their own upstream keys.
+x-proxy-key: &proxy-key ${PROXY_API_KEY-local-dev-key}
 
 services:
   postgres:
@@ -46,7 +51,9 @@ services:
       UPSTREAM_BASE: ${UPSTREAM_BASE:-https://api.openai.com}
       UPSTREAM_API_KEY: ${UPSTREAM_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      PROXY_API_KEY: ${PROXY_API_KEY:-}
+      PROXY_API_KEY: *proxy-key
+      MAX_BODY_BYTES: ${MAX_BODY_BYTES:-4194304}
+      REDACT_TRACES: ${REDACT_TRACES:-1}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
       interval: 2s
@@ -58,13 +65,16 @@ services:
     restart: unless-stopped
 
   eval:
-    build: ./eval
+    build:
+      context: .
+      dockerfile: eval/Dockerfile
     environment:
       DATABASE_URL: *database-url
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       JUDGE_API_KEY: ${JUDGE_API_KEY:-}
       JUDGE_BASE_URL: ${JUDGE_BASE_URL:-}
       JUDGE_MODEL: ${JUDGE_MODEL:-gpt-4o-mini}
+      REDACT_TRACES: ${REDACT_TRACES:-1}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -76,22 +86,41 @@ services:
       - "127.0.0.1:${DASHBOARD_PORT:-8501}:8501"
     environment:
       DATABASE_URL: *database-url
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:-}
     depends_on:
       migrate:
         condition: service_completed_successfully
     restart: unless-stopped
 
-  # Sends sample traffic through the proxy: docker compose --profile demo run --rm demo
+  # Sends the labelled tickets through the proxy: docker compose --profile demo run --rm demo
   demo:
     build: ./demo_agent
     profiles: ["demo"]
     environment:
       PROXY_URL: http://proxy:8000/v1
       DEMO_MODEL: ${DEMO_MODEL:-gpt-4o-mini}
-      PROXY_API_KEY: ${PROXY_API_KEY:-}
+      PROXY_API_KEY: *proxy-key
+      DATABASE_URL: *database-url
     depends_on:
       proxy:
         condition: service_healthy
+
+  # Same image, but checks every run against the case labels and exits non zero on a miss:
+  # docker compose --profile demo run --rm eval-cases
+  eval-cases:
+    build: ./demo_agent
+    profiles: ["demo"]
+    command: ["python", "evaluate.py"]
+    environment:
+      PROXY_URL: http://proxy:8000/v1
+      DEMO_MODEL: ${DEMO_MODEL:-gpt-4o-mini}
+      PROXY_API_KEY: *proxy-key
+      DATABASE_URL: *database-url
+    depends_on:
+      proxy:
+        condition: service_healthy
+      eval:
+        condition: service_started
 
 volumes:
   postgres_data:

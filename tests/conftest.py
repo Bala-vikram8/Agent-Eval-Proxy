@@ -1,6 +1,7 @@
 """Shared fixtures. Tests run the real proxy and mock upstream as subprocesses against a
 throwaway Postgres database created from TEST_DATABASE_URL."""
 import contextlib
+import importlib
 import os
 import socket
 import subprocess
@@ -17,6 +18,11 @@ from psycopg2 import sql
 ROOT = Path(__file__).resolve().parents[1]
 os.environ.setdefault("NO_PROXY", "127.0.0.1,localhost")
 os.environ.setdefault("no_proxy", "127.0.0.1,localhost")
+sys.path.insert(0, str(ROOT / "eval"))
+
+# The shared proxy fixture holds an upstream key, so it must require a proxy key.
+PROXY_KEY = "team-secret"
+AUTH = {"Authorization": f"Bearer {PROXY_KEY}"}
 
 
 def free_port() -> int:
@@ -40,7 +46,8 @@ def wait_until_up(url: str, proc: subprocess.Popen, timeout: float = 20) -> None
 
 # Settings each test passes explicitly, never inherited from the developer's shell.
 CONTROLLED_ENV = {"OPENAI_API_KEY", "UPSTREAM_API_KEY", "UPSTREAM_BASE", "PROXY_API_KEY", "DATABASE_URL",
-                  "JUDGE_API_KEY", "JUDGE_BASE_URL", "JUDGE_MODEL"}
+                  "JUDGE_API_KEY", "JUDGE_BASE_URL", "JUDGE_MODEL", "MAX_BODY_BYTES", "REDACT_TRACES",
+                  "DASHBOARD_PASSWORD", "PROXY_URL", "DEMO_MODEL"}
 
 
 @contextlib.contextmanager
@@ -153,4 +160,30 @@ def start_proxy():
 
 @pytest.fixture(scope="session")
 def proxy(start_proxy, database, mock_upstream) -> str:
-    return start_proxy(DATABASE_URL=database, UPSTREAM_BASE=mock_upstream, UPSTREAM_API_KEY="upstream-key")
+    return start_proxy(DATABASE_URL=database, UPSTREAM_BASE=mock_upstream, UPSTREAM_API_KEY="upstream-key",
+                       PROXY_API_KEY=PROXY_KEY)
+
+
+# Eval worker, in process, with the mock's stub judge ---------------------------------
+
+@pytest.fixture
+def engine(monkeypatch, mock_upstream):
+    monkeypatch.setenv("JUDGE_BASE_URL", f"{mock_upstream}/v1")
+    monkeypatch.setenv("JUDGE_API_KEY", "judge-key")
+    monkeypatch.setenv("JUDGE_MODEL", "mock-judge")
+    monkeypatch.setenv("JUDGE_RETRY_BASE_SECONDS", "0")
+    monkeypatch.delenv("REDACT_TRACES", raising=False)
+    import eval_engine
+    return importlib.reload(eval_engine)
+
+
+@pytest.fixture
+def judge(engine):
+    # No SDK level retries, so each failed attempt is exactly one judge call.
+    return engine.make_client().with_options(max_retries=0)
+
+
+@pytest.fixture
+def conn(db):
+    with contextlib.closing(psycopg2.connect(db)) as connection:
+        yield connection

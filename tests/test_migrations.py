@@ -38,8 +38,10 @@ def test_fresh_database_and_rerun(make_database):
     dsn = make_database()
     apply_schema(dsn)
     apply_schema(dsn)
-    assert {"eval_status", "relevance_score", "ttft_ms", "judge_model"} <= columns(dsn)
+    assert {"eval_status", "relevance_score", "ttft_ms", "judge_model", "run_id", "started_at", "redacted"} <= columns(dsn)
     assert proxy_can_write(dsn)
+    [price] = fetch(dsn, "SELECT count(*) AS n FROM model_prices WHERE model IN ('gpt-4o-mini', 'mock-judge', 'mock-small')")
+    assert price["n"] == 3, "every model the demo and the judge use by default is priced"
 
 
 def test_upgrade_from_first_version(make_database):
@@ -52,9 +54,12 @@ def test_upgrade_from_first_version(make_database):
     apply_schema(dsn)
 
     assert "cost_usd" not in columns(dsn)
-    [row] = fetch(dsn, "SELECT status_code, eval_status, cost_usd FROM traces_enriched WHERE messages <> '[]'::jsonb")
+    [row] = fetch(dsn, """SELECT status_code, eval_status, cost_usd, started_at, created_at
+                          FROM traces_enriched WHERE messages <> '[]'::jsonb""")
     assert row["status_code"] == 200 and row["eval_status"] == "pending"
     assert float(row["cost_usd"]) == (47 * 0.15 + 55 * 0.60) / 1_000_000
+    # Old rows get started_at estimated from the write time and the latency.
+    assert abs((row["created_at"] - row["started_at"]).total_seconds() - 1.397) < 0.001
     assert proxy_can_write(dsn)
 
 
@@ -67,7 +72,8 @@ def test_upgrade_from_second_version_keeps_scores(make_database):
     apply_schema(dsn)
 
     assert not {"faithfulness_score", "faithfulness_reason", "tool_correct"} & columns(dsn)
-    [row] = fetch(dsn, "SELECT eval_status, relevance_score, relevance_reason, unpriced FROM traces_enriched")
+    [row] = fetch(dsn, "SELECT eval_status, relevance_score, relevance_reason, unpriced, redacted FROM traces_enriched")
     assert row["eval_status"] == "scored" and float(row["relevance_score"]) == 1.0
     assert row["relevance_reason"] == "relevant" and row["unpriced"] is True
+    assert row["redacted"] is False, "rows written before the hook existed are marked as such"
     assert proxy_can_write(dsn)

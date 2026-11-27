@@ -26,6 +26,8 @@ from psycopg2 import sql
 
 ROOT = Path(__file__).resolve().parents[1]
 BODY = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "User cannot login before payroll."}]}
+PROXY_KEY = "bench"
+AUTH = {"Authorization": f"Bearer {PROXY_KEY}"}  # the mock ignores it, the proxy requires it
 SEQUENTIAL_REQUESTS = int(os.getenv("BENCH_SEQUENTIAL", "1000"))
 CONCURRENT_REQUESTS = int(os.getenv("BENCH_CONCURRENT", "2000"))
 CONCURRENCY = int(os.getenv("BENCH_CONCURRENCY", "50"))
@@ -82,7 +84,7 @@ def percentile(values: list[float], p: float) -> float:
 
 def sequential(url: str, n: int) -> list[float]:
     timings = []
-    with httpx.Client(base_url=url, timeout=30) as client:
+    with httpx.Client(base_url=url, timeout=30, headers=AUTH) as client:
         for _ in range(50):  # warm up connections and code paths
             client.post("/v1/chat/completions", json=BODY)
         for _ in range(n):
@@ -96,7 +98,7 @@ async def concurrent(url: str, n: int, concurrency: int) -> tuple[list[float], f
     timings: list[float] = []
     queue = iter(range(n))
     limits = httpx.Limits(max_connections=concurrency, max_keepalive_connections=concurrency)
-    async with httpx.AsyncClient(base_url=url, timeout=60, limits=limits) as client:
+    async with httpx.AsyncClient(base_url=url, timeout=60, limits=limits, headers=AUTH) as client:
         async def worker():
             for _ in queue:
                 start = time.perf_counter()
@@ -124,8 +126,8 @@ def main() -> None:
     with throwaway_database(admin_dsn) as dsn, \
             server("mock_upstream", "server:app", {"MOCK_LATENCY_MS": "0"}) as fast_mock, \
             server("mock_upstream", "server:app", {"MOCK_LATENCY_MS": str(UPSTREAM_LATENCY_MS)}) as slow_mock, \
-            server("proxy", "main:app", {"DATABASE_URL": dsn, "UPSTREAM_BASE": fast_mock, "UPSTREAM_API_KEY": "x"}) as fast_proxy, \
-            server("proxy", "main:app", {"DATABASE_URL": dsn, "UPSTREAM_BASE": slow_mock, "UPSTREAM_API_KEY": "x"}) as slow_proxy:
+            server("proxy", "main:app", {"DATABASE_URL": dsn, "UPSTREAM_BASE": fast_mock, "UPSTREAM_API_KEY": "x", "PROXY_API_KEY": PROXY_KEY}) as fast_proxy, \
+            server("proxy", "main:app", {"DATABASE_URL": dsn, "UPSTREAM_BASE": slow_mock, "UPSTREAM_API_KEY": "x", "PROXY_API_KEY": PROXY_KEY}) as slow_proxy:
 
         direct = sequential(fast_mock, SEQUENTIAL_REQUESTS)
         proxied = sequential(fast_proxy, SEQUENTIAL_REQUESTS)

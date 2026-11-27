@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Full stack check used by CI: builds every image, runs the demo agent through the proxy
-# against the mock upstream, waits until every trace is judged, then checks the numbers.
+# Full stack check used by CI: builds every image, runs the labelled cases through the
+# proxy against the mock upstream, lets the case runner check every run (tool, account,
+# amount, completeness, judge), then checks the queue invariants in trace_summary.
 # Runs as its own compose project on other ports, so it never touches your local stack.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -22,17 +23,18 @@ for _ in $(seq 1 90); do
 done
 curl -fs "http://127.0.0.1:${PROXY_PORT}/health" > /dev/null
 
-compose --profile demo run --rm demo
-
-echo "Waiting for the eval worker"
-for _ in $(seq 1 60); do
-  [ "$(psql_value "SELECT count(*) FROM traces WHERE eval_status = 'pending'")" = "0" ] && break
-  sleep 1
-done
+# Runs the cases, waits for the judge, prints expected versus actual, exits non zero on a miss.
+compose --profile demo run --build --rm eval-cases
 
 summary=$(psql_value "SELECT traces, errors, streamed, eval_scored, eval_skipped, eval_failed, eval_pending FROM trace_summary")
 echo "traces|errors|streamed|scored|skipped|failed|pending = ${summary}"
-[ "${summary}" = "11|1|3|9|2|0|0" ] || { echo "unexpected summary"; exit 1; }
+IFS='|' read -r traces errors streamed scored skipped failed pending <<< "${summary}"
+cases=4   # one streamed customer reply per case in demo_agent/cases.py
+[ "${pending}" = "0" ] || { echo "rows still pending"; exit 1; }
+[ "${failed}" = "0" ] || { echo "judge failed on some rows"; exit 1; }
+[ $((scored + skipped)) = "${traces}" ] || { echo "every trace must end scored or skipped"; exit 1; }
+[ "${errors}" = "1" ] || { echo "expected exactly the one deliberate error call"; exit 1; }
+[ "${streamed}" = "${cases}" ] || { echo "expected one streamed reply per case"; exit 1; }
 
 curl -fs "http://127.0.0.1:${DASHBOARD_PORT}/_stcore/health" > /dev/null
 echo "End to end check passed"

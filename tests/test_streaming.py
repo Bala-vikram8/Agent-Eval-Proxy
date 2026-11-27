@@ -52,3 +52,23 @@ def test_tool_call_deltas_are_merged():
     [call] = acc.tool_calls
     assert call["id"] == "call_1" and call["function"] == {"name": "lookup", "arguments": '{"id": 42}'}
     assert acc.response()["choices"][0]["message"]["content"] is None
+
+
+def test_error_events_are_forwarded_and_remembered():
+    acc = StreamAccumulator()
+    acc.feed(event(chunk({"content": "The refund "})), now=0)
+    error = {"error": {"message": "The server had an error.", "type": "server_error"}}
+    assert acc.feed(event(error), now=1) == [event(error)], "the caller still sees the event"
+    assert acc.error == error["error"]
+    response = acc.response()
+    assert response["error"] == error["error"] and response["stream_completed"] is False
+    assert response["choices"][0]["message"]["content"] == "The refund "
+
+
+def test_a_finish_reason_counts_as_completed_even_without_done():
+    acc = StreamAccumulator()
+    acc.feed(event(chunk({"content": "ok"}, "stop")), now=0)
+    assert acc.completed and acc.response()["stream_completed"] is True
+    unfinished = StreamAccumulator()
+    unfinished.feed(event(chunk({"content": "ok"})), now=0)
+    assert not unfinished.completed and unfinished.response()["stream_completed"] is False

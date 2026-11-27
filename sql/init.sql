@@ -6,13 +6,16 @@ SET client_min_messages = warning;
 
 CREATE TABLE IF NOT EXISTS traces (
     id                      SERIAL PRIMARY KEY,
-    created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),  -- when the row was written
+    started_at              TIMESTAMPTZ,                         -- when the proxy sent the request upstream
+    run_id                  TEXT,                                -- x-run-id header: groups the calls of one agent run
     request_id              TEXT,
     model                   TEXT,
     messages                JSONB,
     response                JSONB,
     status_code             INTEGER,
     streamed                BOOLEAN NOT NULL DEFAULT false,
+    redacted                BOOLEAN NOT NULL DEFAULT false,      -- the redaction hook ran before this row was written
     prompt_tokens           INTEGER,
     completion_tokens       INTEGER,
     total_tokens            INTEGER,
@@ -33,7 +36,7 @@ CREATE TABLE IF NOT EXISTS traces (
 
 -- Upgrade path from earlier versions ------------------------------------------------
 
--- The first versions stored an "answer relevance" score under a faithfulness name.
+-- The first versions stored the relevance score under a different column name.
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM information_schema.columns
@@ -58,6 +61,9 @@ END $$;
 
 ALTER TABLE traces ADD COLUMN IF NOT EXISTS status_code             INTEGER;
 ALTER TABLE traces ADD COLUMN IF NOT EXISTS streamed                BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE traces ADD COLUMN IF NOT EXISTS redacted                BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE traces ADD COLUMN IF NOT EXISTS started_at              TIMESTAMPTZ;
+ALTER TABLE traces ADD COLUMN IF NOT EXISTS run_id                  TEXT;
 ALTER TABLE traces ADD COLUMN IF NOT EXISTS ttft_ms                 INTEGER;
 ALTER TABLE traces ADD COLUMN IF NOT EXISTS eval_status             TEXT NOT NULL DEFAULT 'pending';
 ALTER TABLE traces ADD COLUMN IF NOT EXISTS eval_attempts           INTEGER NOT NULL DEFAULT 0;
@@ -83,6 +89,10 @@ WHERE status_code IS NULL AND jsonb_typeof(response) = 'object' AND response ? '
 -- Rows that already carry a score should not be judged again.
 UPDATE traces SET eval_status = 'scored', evaluated_at = coalesce(evaluated_at, created_at)
 WHERE eval_status = 'pending' AND relevance_score IS NOT NULL;
+-- Rows written before started_at existed: the write happened latency_ms after the request
+-- started, so this is a close estimate rather than a measurement.
+UPDATE traces SET started_at = created_at - make_interval(secs => coalesce(latency_ms, 0) / 1000.0)
+WHERE started_at IS NULL;
 
 DO $$
 BEGIN
@@ -99,6 +109,8 @@ DROP INDEX IF EXISTS idx_traces_score;
 CREATE INDEX IF NOT EXISTS traces_created_at_idx ON traces (created_at);
 -- The eval worker claims pending rows in id order; this keeps that lookup small.
 CREATE INDEX IF NOT EXISTS traces_eval_pending_idx ON traces (id) WHERE eval_status = 'pending';
+-- One agent run is read back as its calls in the order they started.
+CREATE INDEX IF NOT EXISTS traces_run_id_idx ON traces (run_id, started_at) WHERE run_id IS NOT NULL;
 
 -- Prices ----------------------------------------------------------------------------
 
@@ -111,8 +123,12 @@ CREATE TABLE IF NOT EXISTS model_prices (
 );
 
 -- Seed rows never overwrite a price you have edited. Add your own models the same way.
-INSERT INTO model_prices (model, input_usd_per_mtok, output_usd_per_mtok, source, checked_on)
-VALUES ('gpt-4o-mini', 0.15, 0.60, 'https://anotherwrapper.com/llm-pricing/gpt-4o-mini-2024-07-18', DATE '2026-10-22')
+-- Every model the demo agent and the judge use by default has a row, including the offline
+-- mock models at zero, so a $0 cost means "free", never "unknown".
+INSERT INTO model_prices (model, input_usd_per_mtok, output_usd_per_mtok, source, checked_on) VALUES
+    ('gpt-4o-mini', 0.15, 0.60, 'https://anotherwrapper.com/llm-pricing/gpt-4o-mini-2024-07-18', DATE '2026-10-22'),
+    ('mock-small',  0.00, 0.00, 'offline mock upstream, costs nothing',                          DATE '2026-11-21'),
+    ('mock-judge',  0.00, 0.00, 'offline mock judge, costs nothing',                             DATE '2026-11-21')
 ON CONFLICT (model) DO NOTHING;
 
 -- Views used by the dashboard ----------------------------------------------------------
@@ -122,6 +138,7 @@ DROP VIEW IF EXISTS trace_summary;
 DROP VIEW IF EXISTS traces_enriched;
 
 -- Model ids like gpt-4o-mini-2024-07-18 are priced as gpt-4o-mini.
+-- A call or a judge verdict whose model has no price row is flagged, never priced at $0.
 CREATE VIEW traces_enriched AS
 SELECT
     t.*,
@@ -129,7 +146,8 @@ SELECT
         AS cost_usd,
     (t.judge_prompt_tokens * jp.input_usd_per_mtok + t.judge_completion_tokens * jp.output_usd_per_mtok) / 1000000.0
         AS judge_cost_usd,
-    (t.status_code = 200 AND t.prompt_tokens IS NOT NULL AND p.model IS NULL) AS unpriced
+    (t.status_code = 200 AND t.prompt_tokens IS NOT NULL AND p.model IS NULL) AS unpriced,
+    (t.judge_prompt_tokens IS NOT NULL AND jp.model IS NULL)                  AS judge_unpriced
 FROM traces t
 LEFT JOIN model_prices p
        ON p.model = regexp_replace(t.model, '-\d{4}-\d{2}-\d{2}$', '')
@@ -152,6 +170,7 @@ SELECT
     coalesce(sum(cost_usd), 0)                                      AS model_cost_usd,
     coalesce(sum(judge_cost_usd), 0)                                AS judge_cost_usd,
     count(*) FILTER (WHERE unpriced)                                AS unpriced_traces,
+    count(*) FILTER (WHERE judge_unpriced)                          AS unpriced_judge_traces,
     avg(relevance_score)                                            AS avg_relevance,
     count(*) FILTER (WHERE eval_status = 'scored')                  AS eval_scored,
     count(*) FILTER (WHERE eval_status = 'skipped')                 AS eval_skipped,
