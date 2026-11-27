@@ -6,9 +6,15 @@
 
 An OpenAI compatible proxy that records every `POST /v1/chat/completions` call, streamed or not, in Postgres, groups the calls of one agent run under a run id, scores each text reply for relevance with a judge model after the fact, and checks a set of labelled support tickets against what the stored traces say the agent did. One Streamlit page shows error rates, latency, cost and scores. An agent plugs in by changing its base URL. This is a local engineering project, not a hosted service and not a safety control.
 
-![AgentEval dashboard](screenshots/dashboard.png)
+### Dashboard
 
-*The dashboard after a run of the offline demo. Offline mode uses the mock model `mock-small` and the stub judge `mock-judge`, so replies and scores are synthetic and cost nothing. The screenshot is from an earlier version of the demo tickets; your numbers will differ.*
+Summary metrics after running the four labelled cases. Offline mode uses the mock model `mock-small` and the stub judge `mock-judge`, so replies and scores are synthetic and cost nothing.
+
+![AgentEval summary](screenshots/traces_1.png)
+
+Recent traces grouped by `run_id`. Each run shows the tool calls, the streamed customer reply, latency, and the judge score. The four labelled cases all scored 1.00. The single error row is the deliberate request to a non-existent model that the demo sends at the end.
+
+![AgentEval traces](screenshots/traces_2.png)
 
 ## What is in it
 
