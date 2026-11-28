@@ -4,7 +4,7 @@
 
 **Chat Completions tracing proxy with asynchronous answer relevance scoring.**
 
-An OpenAI compatible proxy that records every `POST /v1/chat/completions` call, streamed or not, in Postgres, groups the calls of one agent run under a run id, scores each text reply for relevance with a judge model after the fact, and checks a set of labelled support tickets against what the stored traces say the agent did. One Streamlit page shows error rates, latency, cost and scores. An agent plugs in by changing its base URL. This is a local engineering project, not a hosted service and not a safety control.
+An OpenAI compatible proxy that records successful `POST /v1/chat/completions` calls, streamed or not, in Postgres, groups the calls of one agent run under a run id, scores each text reply for relevance with a judge model after the fact, and checks a set of labelled support tickets against what the stored traces say the agent did. One Streamlit page shows error rates, latency, cost and scores. An agent plugs in by changing its base URL. This is a local engineering project, not a hosted service and not a safety control.
 
 ### Dashboard
 
@@ -12,7 +12,7 @@ Summary metrics after running the four labelled cases. Offline mode uses the moc
 
 ![AgentEval summary](screenshots/traces_1.png)
 
-Recent traces grouped by `run_id`. Each run shows the tool calls, the streamed customer reply, latency, and the judge score. The four labelled cases all scored 1.00. The single error row is the deliberate request to a non-existent model that the demo sends at the end.
+Recent traces grouped by `run_id`. The table shows status, latency, token counts and the judge score for each call. Tool calls and reply text are stored but are not shown in this view. The four labelled cases all scored 1.00. The single error row is the deliberate request to a non-existent model that the demo sends at the end.
 
 ![AgentEval traces](screenshots/traces_2.png)
 
@@ -148,7 +148,7 @@ What the proxy adds, from `bench/overhead.py`: the mock upstream, the proxy, Pos
 | 50 concurrent clients, upstream takes 100 ms | 105 / 346 ms | 313 / 1,303 ms | 354 / 104 req/s |
 
 * One request at a time, the proxy adds about 2.5 ms at p50 and 5 ms at p95.
-* Under 50 concurrent clients this small VM runs out of CPU at about 100 requests per second through the proxy. Request and response bodies are parsed in Python on every call; the trace writes are not the bottleneck.
+* Under 50 concurrent clients this small VM runs out of CPU at about 100 requests per second through the proxy. Request and response bodies are parsed in Python on every call. The hand-off to the writer threads is currently the limiter under concurrency.
 * All 3,050 proxied requests in the benchmark were recorded.
 
 Numbers depend on the machine; rerun the script on yours.

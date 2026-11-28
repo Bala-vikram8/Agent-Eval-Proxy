@@ -28,7 +28,7 @@ Why the code is shaped the way it is, what each choice costs, and what I would c
 
 ## Redaction
 
-* `proxy/redact.py` replaces email addresses, card numbers, US social security numbers, phone numbers, API keys and bearer tokens with labelled placeholders. The proxy applies it to `messages`, `response` and `tool_calls` before the INSERT and sets `redacted = true` on the row. The eval worker applies the same function to the system prompt, request, tool results and reply before building the judge prompt, so rows written before the hook existed, or by a proxy running with `REDACT_TRACES=0`, still never reach the judge raw.
+* `proxy/redact.py` replaces email addresses, card numbers, US social security numbers, phone numbers, API keys and bearer tokens with labelled placeholders. The proxy applies it to `messages`, `response` and `tool_calls` before the INSERT and sets `redacted = true` on the row. The eval worker applies the same function to the system prompt, request, tool results and reply before building the judge prompt when redaction is enabled.
 * It is pattern based on purpose: no model call, no network, deterministic, testable. The cost is that it catches identifiers, not meaning. A name in free text passes through. Treat it as a floor.
 * Two deliberate trade offs: a digit run only counts as a card number when it passes the Luhn check, so millisecond timestamps and most long ids survive; and a bare ten digit number is treated as a phone number, because nothing in the text distinguishes the two. If your agents carry ten digit ids, adjust the pattern in `proxy/redact.py`.
 * Every pattern is bounded, so a tool result carrying a large hex or base64 blob is scanned in linear time. The first version of the email pattern was not, and a 100 KB blob held the interpreter lock for seconds inside the writer thread, which stalled every request. There is a test with a time limit for this.
@@ -75,7 +75,7 @@ Why the code is shaped the way it is, what each choice costs, and what I would c
 ## Performance limits
 
 * Sequential overhead is a few milliseconds (see the README table).
-* Under heavy concurrency on a small machine the proxy is CPU bound. Request and response bodies are parsed as JSON and every call passes through httpx and the ASGI stack in Python. Taking the database away did not raise throughput, so the trace writes are not the bottleneck.
+* Under heavy concurrency on a small machine the proxy is CPU bound. Request and response bodies are parsed as JSON and every call passes through httpx and the ASGI stack in Python. The hand-off to the writer threads is currently the limiter. Taking the database away does not remove that cost.
 * The benchmark sends one short, non streamed body. The streaming relay and realistic multi turn bodies are not measured.
 * Ways to scale: more uvicorn workers or replicas behind a load balancer, or a gateway in Go or Rust when throughput matters more than readability.
 
