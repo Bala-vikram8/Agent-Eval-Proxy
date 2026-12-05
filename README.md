@@ -4,7 +4,7 @@
 
 **Chat Completions tracing proxy with asynchronous answer relevance scoring.**
 
-An OpenAI compatible proxy that records successful `POST /v1/chat/completions` calls, streamed or not, in Postgres, groups the calls of one agent run under a run id, scores each text reply for relevance with a judge model after the fact, and checks a set of labelled support tickets against what the stored traces say the agent did. One Streamlit page shows error rates, latency, cost and scores. An agent plugs in by changing its base URL. This is a local engineering project, not a hosted service and not a safety control.
+An OpenAI compatible proxy that records successful `POST /v1/chat/completions` calls, streamed or not, in Postgres, groups the calls of one agent run under a run id, scores each text reply for relevance with a judge model after the fact, and checks a set of labelled support tickets against what the stored traces say the agent did. One Streamlit page shows error rates, latency, cost and scores. An agent using the Chat Completions API can plug in by changing its base URL and configuring authentication. This is a local engineering project, not a hosted service and not a safety control. Trace collection is best effort, not a guarantee that every request is durably recorded.
 
 ### Dashboard
 
@@ -18,7 +18,7 @@ Recent traces grouped by `run_id`. The table shows status, latency, token counts
 
 ## What is in it
 
-* **An evaluation queue in Postgres.** Every trace starts `pending` and ends `scored`, `skipped` with a reason (upstream error, tool call turn with no text) or `failed` after three judge attempts with exponential backoff. Workers claim rows with `SELECT ... FOR UPDATE SKIP LOCKED`, so several can share the queue and a bad row never blocks the rest. A test proves two workers never claim the same row.
+* **An evaluation queue in Postgres.** Every trace starts `pending` and ends `scored`, `skipped` with a reason (upstream error, tool call turn with no text) or `failed` after three judge attempts with exponential backoff. Workers claim rows with `SELECT ... FOR UPDATE SKIP LOCKED`, so several workers can share the queue without waiting on rows currently locked by another worker. A test proves two workers never claim the same row.
 * **Tested in place upgrades.** `sql/init.sql` is idempotent and runs on every start. The test suite applies it on top of frozen copies of the two earlier schemas and checks that existing scores survive, the stored cost column is dropped, and old rows get an estimated `started_at`.
 * **Run ids.** The agent sends an `x-run-id` header once per `agent.invoke()`; the proxy strips it before forwarding and stores it on every call of that run, indexed, so a run can be read back in order.
 * **Labelled cases.** Four synthetic tickets whose expected tool decision and expected amount never appear in the ticket text; the account number does, because the agent has to pass it to the tool. `make eval` runs them through the proxy and checks the stored traces, printing expected versus actual per ticket and exiting non zero on a miss or an incomplete run.
@@ -169,9 +169,10 @@ scripts/e2e_offline.sh
 ## Limitations
 
 * Only chat completions are recorded. Other endpoints, including the Responses API, pass through without a trace.
+* There is no native MCP instrumentation. The proxy can observe function calls and tool results included in intercepted model traffic, but cannot independently observe MCP discovery, tool server execution, or verify whether an external business action succeeded.
 * The judge measures relevance and consistency with the context it is shown (system prompt, request, tool results). It does not establish that a reply is true, safe or compliant. Its score is not a safety guarantee, and it has not been calibrated against human labels.
 * The reply being judged is part of the judge input and can attempt to manipulate the score.
-* The offline judge is a stub that compares amounts, account numbers and keywords. It exercises the pipeline; it is not an evaluation of anything.
+* The offline judge is a stub that compares amounts, account numbers and keywords. The four synthetic cases exercise the evaluation pipeline and deterministic trace checks; they do not establish real model accuracy, judge calibration, or production reliability.
 * No drift baselines, alerts or quality gates beyond the labelled case check.
 * Redaction is pattern based. Retention, deletion and access control on Postgres are not implemented.
 * In process trace writes have no durability guarantee or bounded queue. A database outage or an abrupt proxy shutdown loses the traces in flight.
@@ -185,6 +186,12 @@ This repository is **not ready for production traffic or sensitive customer data
 3. **Evaluation you can trust:** a labelled dataset from real traffic, a judge error rate measured against those labels with a judge model different from the one under test, and a regression gate on it.
 4. **Operational monitoring:** per agent baselines and drift alerts, queue depth and worker health, structured logs.
 5. **Delivery:** managed Postgres, private networking, least privilege, backups, load testing and cost limits.
+
+## Open engineering questions
+
+* How should trace ingestion balance request latency and availability against evidence loss during database outages or process termination? A bounded durable buffer is a possible design, not an implemented guarantee.
+* How should changes in MCP tool contracts, descriptions or output semantics be tested against repeatable agent tasks? A separate synthetic drift benchmark could compare baseline and variant outcomes; no such benchmark or native MCP support is implemented here.
+* How should evaluation evidence be consumed by a separate assurance system that independently verifies business outcomes? The proxy is observational and does not authorize financial actions or guarantee their completion. Integration with future assurance projects is a proposal, not an existing dependency.
 
 ## Related tools
 
